@@ -13,27 +13,51 @@ WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 WELCOME_TEXT = (
-    "\u2728 Добро пожаловать в «Хранитель Кристаллов»!\n\n"
-    "Добывай ману, качай магических помощников и собирай бонусы. "
-    "Приглашай друзей — получите бонус вместе!\n\n"
-    "Нажми кнопку ниже, чтобы начать \U0001F447"
+    "💎 <b>Добро пожаловать в «Хранитель Кристаллов»!</b>\n\n"
+    "⛏️ <b>Добывай ману:</b> тапай по кристаллу, лови криты и нанимай магических помощников.\n"
+    "🗺️ <b>Исследуй 5 глубин:</b> истощай Кристальные пещеры, Ледяные гроты и Огненные недра, чтобы добраться до Астральной бездны.\n"
+    "✨ <b>Перерождайся:</b> собирай Осколки Вечности (+20% к добыче за каждый), качай постоянные Реликвии и штурмуй <b>Топ-10</b>!\n\n"
+    "👇 <i>Нажми кнопку ниже, чтобы войти в игру:</i>"
+)
+
+HELP_TEXT = (
+    "📖 <b>Как играть в «Хранитель Кристаллов»</b>\n\n"
+    "1️⃣ <b>Мана и улучшения:</b> жми на кристалл для ручной добычи (шанс крита x5–x10) и покупай помощников в «Лавке» для пассивного дохода даже офлайн.\n"
+    "2️⃣ <b>Истощение шахт:</b> каждая из 5 глубин имеет ограниченный запас. Когда шахта истощена на <b>75%</b> — открывается следующая, более прибыльная локация.\n"
+    "3️⃣ <b>Вечность и Реликвии:</b> дойдя до Огненных недр, совершай Перерождение ради <b>Осколков Вечности (✨)</b>. Они не сгорают и усиливают всю добычу навсегда.\n"
+    "4️⃣ <b>Бонусы:</b> заходи каждый день за серией наград (🔥), лови бонусные сундуки (🎁) и приглашай друзей за +2 500 маны."
 )
 
 
-def send_welcome(chat_id):
+def build_webapp_url(start_param=""):
+    url = WEBAPP_URL
+    if start_param:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}tgWebAppStartParam={start_param}"
+    return url
+
+
+def build_main_keyboard(start_param=""):
+    return {
+        "inline_keyboard": [
+            [{"text": "💎 Играть в Хранитель Кристаллов", "web_app": {"url": build_webapp_url(start_param)}}],
+            [{"text": "📖 Как играть", "callback_data": "show_help"}],
+        ]
+    }
+
+
+def send_message(chat_id, text, reply_markup=None):
     payload = {
         "chat_id": chat_id,
-        "text": WELCOME_TEXT,
-        "reply_markup": {
-            "inline_keyboard": [[
-                {"text": "\U0001F48E Играть", "web_app": {"url": WEBAPP_URL}}
-            ]]
-        },
+        "text": text,
+        "parse_mode": "HTML",
     }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
     try:
         requests.post(f"{API_URL}/sendMessage", json=payload, timeout=10)
     except requests.RequestException:
-        pass  # best-effort: a dropped welcome message shouldn't crash the webhook
+        pass  # best-effort: a dropped message shouldn't crash the webhook
 
 
 @app.get("/")
@@ -52,12 +76,46 @@ def webhook():
             return "forbidden", 403
 
     update = request.get_json(silent=True) or {}
+
+    if "callback_query" in update:
+        cb = update["callback_query"]
+        cb_id = cb.get("id")
+        chat = cb.get("message", {}).get("chat")
+        if cb.get("data") == "show_help" and chat:
+            try:
+                requests.post(f"{API_URL}/answerCallbackQuery", json={"callback_query_id": cb_id}, timeout=5)
+            except requests.RequestException:
+                pass
+            send_message(
+                chat["id"],
+                HELP_TEXT,
+                reply_markup={
+                    "inline_keyboard": [[
+                        {"text": "💎 Начать добычу", "web_app": {"url": WEBAPP_URL}}
+                    ]]
+                },
+            )
+        return "ok", 200
+
     message = update.get("message") or update.get("edited_message") or {}
-    text = message.get("text", "")
+    text = (message.get("text") or "").strip()
     chat = message.get("chat")
 
-    if chat and text.startswith("/start"):
-        send_welcome(chat["id"])
+    if not chat:
+        return "ok", 200
+
+    if text.startswith("/help"):
+        send_message(chat["id"], HELP_TEXT, reply_markup=build_main_keyboard())
+    elif text.startswith("/start"):
+        parts = text.split(maxsplit=1)
+        ref_param = parts[1] if len(parts) > 1 else ""
+        send_message(chat["id"], WELCOME_TEXT, reply_markup=build_main_keyboard(ref_param))
+    else:
+        send_message(
+            chat["id"],
+            "Нажми кнопку ниже, чтобы вернуться к кристаллу 👇",
+            reply_markup=build_main_keyboard(),
+        )
 
     return "ok", 200
 
