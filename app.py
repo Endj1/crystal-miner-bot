@@ -77,7 +77,7 @@ def create_invoice():
         "title": item["title"],
         "description": item["description"],
         "payload": invoice_payload,
-        "provider_token": "",  # Для Telegram Stars (XTR) обязательно пустая строка
+        "provider_token": "",
         "currency": "XTR",
         "prices": [
             {"label": item["title"], "amount": item["stars"]}
@@ -95,7 +95,6 @@ def create_invoice():
 def telegram_webhook():
     update = request.get_json(silent=True) or {}
 
-    # 1. Обязательное подтверждение платежа в Telegram Stars (до 10 сек)
     if "pre_checkout_query" in update:
         pcq = update["pre_checkout_query"]
         tg_post("answerPreCheckoutQuery", {
@@ -104,7 +103,6 @@ def telegram_webhook():
         })
         return jsonify({"ok": True}), 200
 
-    # 2. Обработка сообщений и успешной оплаты
     message = update.get("message") or {}
     chat_id = (message.get("chat") or {}).get("id")
 
@@ -118,10 +116,13 @@ def telegram_webhook():
         item = STARS_CATALOG.get(meta.get("item_id", ""), {})
         title = item.get("title", "Набор Хранителя")
 
+        msg_text = (
+            f"✨ Спасибо за покупку ({total_stars} ⭐)!\n"
+            f"Награда «{title}» уже зачислена в игру."
+        )
         tg_post("sendMessage", {
             "chat_id": chat_id,
-            "text": f"✨ Спасибо за покупку ({total_stars} ⭐)!
-Награда «{title}» уже зачислена в игру.",
+            "text": msg_text,
             "reply_markup": {
                 "inline_keyboard": [[
                     {"text": "💎 Вернуться в игру", "web_app": {"url": WEBAPP_URL}}
@@ -136,18 +137,15 @@ def telegram_webhook():
         start_param = parts[1].strip() if len(parts) > 1 else ""
         launch_url = f"{WEBAPP_URL}?tgWebAppStartParam={start_param}" if start_param else WEBAPP_URL
 
+        welcome_text = (
+            "💎 Добро пожаловать в «Хранитель Кристаллов»!\n\n"
+            "⛏️ Тапай по кристаллу и открывай 5 магических глубин\n"
+            "🎡 Крути Колесо Фортуны каждые 6 часов\n"
+            "✨ Копи Осколки Вечности и покоряй Топ-10!"
+        )
         tg_post("sendMessage", {
             "chat_id": chat_id,
-            "text": (
-                "💎 Добро пожаловать в «Хранитель Кристаллов»!
-
-"
-                "⛏️ Тапай по кристаллу и открывай 5 магических глубин
-"
-                "🎡 Крути Колесо Фортуны каждые 6 часов
-"
-                "✨ Копи Осколки Вечности и покоряй Топ-10!"
-            ),
+            "text": welcome_text,
             "reply_markup": {
                 "inline_keyboard": [
                     [{"text": "🎮 Играть сейчас", "web_app": {"url": launch_url}}],
