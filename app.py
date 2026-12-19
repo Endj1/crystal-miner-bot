@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import logging
 import requests
 from flask import Flask, request, jsonify
@@ -14,6 +15,9 @@ CORS(app)
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 WEBAPP_URL = os.environ.get("WEBAPP_URL", "https://endj1.github.io/Crystal-miner/")
 CHANNEL_URL = os.environ.get("CHANNEL_URL", "https://t.me/Crystal_miner7")
+
+FIREBASE_DB_URL = "https://crystal-miner-8f1d6-default-rtdb.europe-west1.firebasedatabase.app"
+FIREBASE_DB_SECRET = os.environ.get("FIREBASE_DB_SECRET", "")
 
 TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
@@ -32,7 +36,7 @@ STARS_CATALOG = {
     },
     "stars_shards_50": {
         "title": "Сокровищница Вечности (+50 ✨)",
-        "description": "Максимальный набор с выгодой — взлёт в Топ-10 Хранителей",
+        "description": "Максимальный набор с выгодой — взлёт в Рейтинг Хранителей",
         "stars": 260,
         "shards": 50
     },
@@ -51,6 +55,46 @@ def tg_post(method: str, payload: dict):
         return {"ok": False, "description": "BOT_TOKEN missing"}
     resp = requests.post(f"{TG_API}/{method}", json=payload, timeout=10)
     return resp.json()
+
+
+def record_stars_payment(user_id: str, username: str, first_name: str, amount: int, item_id: str, charge_id: str):
+    """Записывает подтверждённую оплату Stars в Firebase (/payments и /players/{id}/starsSpent)."""
+    if not FIREBASE_DB_SECRET:
+        logger.error("FIREBASE_DB_SECRET is not set — payment not saved to Firebase!")
+        return
+
+    auth = {"auth": FIREBASE_DB_SECRET}
+    now_ms = int(time.time() * 1000)
+
+    try:
+        # 1. Проверяем, не был ли этот платёж уже записан (защита от повторного webhook)
+        payment_url = f"{FIREBASE_DB_URL}/payments/{charge_id}.json"
+        existing = requests.get(payment_url, params=auth, timeout=10)
+        if existing.status_code == 200 and existing.json() is not None:
+            logger.info("Payment %s already recorded, skipping.", charge_id)
+            return
+
+        # 2. Сохраняем детальную запись о покупке в /payments/{charge_id}
+        payment_data = {
+            "userId": str(user_id),
+            "name": first_name or "",
+            "username": username or "",
+            "stars": int(amount),
+            "item": item_id,
+            "createdAt": now_ms,
+        }
+        requests.put(payment_url, params=auth, json=payment_data, timeout=10)
+
+        # 3. Увеличиваем общую сумму донатов игрока /players/{user_id}/starsSpent
+        spent_url = f"{FIREBASE_DB_URL}/players/{user_id}/starsSpent.json"
+        resp = requests.get(spent_url, params=auth, timeout=10)
+        current_spent = resp.json() if resp.status_code == 200 and isinstance(resp.json(), (int, float)) else 0
+        new_total = int(current_spent) + int(amount)
+        requests.put(spent_url, params=auth, json=new_total, timeout=10)
+
+        logger.info("Recorded Stars payment: user=%s, amount=%s, total=%s", user_id, amount, new_total)
+    except Exception as e:
+        logger.exception("Failed to record Stars payment in Firebase: %s", e)
 
 
 @app.route("/", methods=["GET"])
@@ -109,12 +153,26 @@ def telegram_webhook():
     if "successful_payment" in message and chat_id:
         sp = message["successful_payment"]
         total_stars = sp.get("total_amount", 0)
+        charge_id = sp.get("telegram_payment_charge_id") or str(int(time.time() * 1000))
         try:
             meta = json.loads(sp.get("invoice_payload", "{}"))
         except Exception:
             meta = {}
-        item = STARS_CATALOG.get(meta.get("item_id", ""), {})
+
+        item_id = meta.get("item_id", "")
+        item = STARS_CATALOG.get(item_id, {})
         title = item.get("title", "Набор Хранителя")
+
+        sender = message.get("from") or {}
+        player_id = str(meta.get("user_id") or sender.get("id") or chat_id)
+        record_stars_payment(
+            user_id=player_id,
+            username=sender.get("username", ""),
+            first_name=sender.get("first_name", "Игрок"),
+            amount=total_stars,
+            item_id=item_id,
+            charge_id=charge_id,
+        )
 
         msg_text = (
             f"✨ Спасибо за покупку ({total_stars} ⭐)!\n"
@@ -141,7 +199,7 @@ def telegram_webhook():
             "💎 Добро пожаловать в «Хранитель Кристаллов»!\n\n"
             "⛏️ Тапай по кристаллу и открывай 5 магических глубин\n"
             "🎡 Крути Колесо Фортуны каждые 6 часов\n"
-            "✨ Копи Осколки Вечности и покоряй Топ-10!"
+            "✨ Копи Осколки Вечности и покоряй Рейтинг!"
         )
         tg_post("sendMessage", {
             "chat_id": chat_id,
