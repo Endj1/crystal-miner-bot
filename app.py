@@ -15,6 +15,7 @@ CORS(app)
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 WEBAPP_URL = os.environ.get("WEBAPP_URL", "https://endj1.github.io/Crystal-miner/")
 CHANNEL_URL = os.environ.get("CHANNEL_URL", "https://t.me/Crystal_miner7")
+CHANNEL_USERNAME = os.environ.get("CHANNEL_USERNAME", "@Crystal_miner7")
 
 FIREBASE_DB_URL = "https://crystal-miner-8f1d6-default-rtdb.europe-west1.firebasedatabase.app"
 FIREBASE_DB_SECRET = os.environ.get("FIREBASE_DB_SECRET", "")
@@ -23,10 +24,10 @@ TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 STARS_CATALOG = {
     "stars_shards_5": {
-        "title": "Мешочек Осколков (+5 ✨)",
-        "description": "Навсегда усиливает добычу на +100% и открывает Реликвии",
+        "title": "Мешочек Усиления (×2 на 24ч)",
+        "description": "Удваивает всю добычу (+100%) на 24 часа",
         "stars": 80,
-        "shards": 5
+        "shards": 0
     },
     "stars_shards_20": {
         "title": "Сундук Архимага (+20 ✨)",
@@ -67,14 +68,12 @@ def record_stars_payment(user_id: str, username: str, first_name: str, amount: i
     now_ms = int(time.time() * 1000)
 
     try:
-        # 1. Проверяем, не был ли этот платёж уже записан (защита от повторного webhook)
         payment_url = f"{FIREBASE_DB_URL}/payments/{charge_id}.json"
         existing = requests.get(payment_url, params=auth, timeout=10)
         if existing.status_code == 200 and existing.json() is not None:
             logger.info("Payment %s already recorded, skipping.", charge_id)
             return
 
-        # 2. Сохраняем детальную запись о покупке в /payments/{charge_id}
         payment_data = {
             "userId": str(user_id),
             "name": first_name or "",
@@ -85,7 +84,6 @@ def record_stars_payment(user_id: str, username: str, first_name: str, amount: i
         }
         requests.put(payment_url, params=auth, json=payment_data, timeout=10)
 
-        # 3. Увеличиваем общую сумму донатов игрока /players/{user_id}/starsSpent
         spent_url = f"{FIREBASE_DB_URL}/players/{user_id}/starsSpent.json"
         resp = requests.get(spent_url, params=auth, timeout=10)
         current_spent = resp.json() if resp.status_code == 200 and isinstance(resp.json(), (int, float)) else 0
@@ -133,6 +131,90 @@ def create_invoice():
         return jsonify({"error": res.get("description", "Telegram API error")}), 500
 
     return jsonify({"invoice_link": res["result"]}), 200
+
+
+@app.route("/api/redeem-promo", methods=["POST"])
+def redeem_promo():
+    if not FIREBASE_DB_SECRET:
+        return jsonify({"error": "Сервер промокодов не настроен"}), 500
+
+    data = request.get_json(silent=True) or {}
+    user_id = str(data.get("user_id", "")).strip()
+    code = str(data.get("code", "")).strip().upper()
+
+    if not user_id or not code:
+        return jsonify({"error": "Введите промокод"}), 400
+    if not all(c.isalnum() or c in "_-" for c in code) or len(code) > 32:
+        return jsonify({"error": "Некорректный формат кода"}), 400
+
+    auth = {"auth": FIREBASE_DB_SECRET}
+    promo_url = f"{FIREBASE_DB_URL}/promos/{code}.json"
+
+    try:
+        resp = requests.get(promo_url, params=auth, timeout=10)
+        promo = resp.json() if resp.status_code == 200 else None
+
+        if not promo or not isinstance(promo, dict):
+            return jsonify({"error": "Промокод не найден"}), 404
+        if not promo.get("active", True):
+            return jsonify({"error": "Промокод уже недействителен"}), 400
+
+        used_by = promo.get("usedBy") or {}
+        if user_id in used_by:
+            return jsonify({"error": "Ты уже активировал этот промокод"}), 400
+
+        max_uses = int(promo.get("maxUses") or 0)
+        used_count = int(promo.get("usedCount") or 0)
+        if max_uses > 0 and used_count >= max_uses:
+            return jsonify({"error": "Лимит активаций исчерпан"}), 400
+
+        now_ms = int(time.time() * 1000)
+        expires_at = promo.get("expiresAt")
+        if expires_at and now_ms > int(expires_at):
+            return jsonify({"error": "Срок действия промокода истёк"}), 400
+
+        requests.put(
+            f"{FIREBASE_DB_URL}/promos/{code}/usedBy/{user_id}.json",
+            params=auth, json=now_ms, timeout=10
+        )
+        requests.put(
+            f"{FIREBASE_DB_URL}/promos/{code}/usedCount.json",
+            params=auth, json=used_count + 1, timeout=10
+        )
+
+        reward_type = promo.get("rewardType", "shards")
+        reward = {"type": reward_type}
+        if reward_type == "boost":
+            reward["mul"] = int(promo.get("mul", 2))
+            reward["sec"] = int(promo.get("sec", 1800))
+        else:
+            reward["amount"] = int(promo.get("amount", 1))
+
+        return jsonify({"ok": True, "reward": reward}), 200
+    except Exception as e:
+        logger.exception("Promo redeem error: %s", e)
+        return jsonify({"error": "Ошибка сервера, попробуйте позже"}), 500
+
+
+@app.route("/api/check-subscription", methods=["POST"])
+def check_subscription():
+    data = request.get_json(silent=True) or {}
+    user_id = str(data.get("user_id", "")).strip()
+    if not user_id or not user_id.isdigit():
+        return jsonify({"subscribed": False, "error": "Неверный user_id"}), 400
+
+    res = tg_post("getChatMember", {
+        "chat_id": CHANNEL_USERNAME,
+        "user_id": int(user_id)
+    })
+
+    if not res.get("ok"):
+        logger.warning("getChatMember failed for %s: %s", user_id, res)
+        return jsonify({"subscribed": False, "error": "Не удалось проверить подписку"}), 502
+
+    status = (res.get("result") or {}).get("status", "")
+    is_subscribed = status in ("member", "administrator", "creator")
+    return jsonify({"subscribed": is_subscribed, "status": status}), 200
 
 
 @app.route("/webhook", methods=["POST"])
