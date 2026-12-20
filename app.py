@@ -49,6 +49,14 @@ STARS_CATALOG = {
     }
 }
 
+RAID_BOSSES = [
+    {"level": 1, "name": "Обсидиановый голем", "maxHp": 50000, "ash": 2, "ice": 1, "mana": 25000},
+    {"level": 2, "name": "Ледяной титан", "maxHp": 100000, "ash": 3, "ice": 2, "mana": 50000},
+    {"level": 3, "name": "Пожиратель недр", "maxHp": 200000, "ash": 4, "ice": 3, "mana": 100000},
+]
+
+RAID_DURATION_SEC = 24 * 60 * 60  # 24 часа на босса
+
 
 def tg_post(method: str, payload: dict):
     if not BOT_TOKEN:
@@ -93,6 +101,37 @@ def record_stars_payment(user_id: str, username: str, first_name: str, amount: i
         logger.info("Recorded Stars payment: user=%s, amount=%s, total=%s", user_id, amount, new_total)
     except Exception as e:
         logger.exception("Failed to record Stars payment in Firebase: %s", e)
+
+
+def get_or_create_raid():
+    """Читает текущего рейд-босса из Firebase или создаёт нового."""
+    auth = {"auth": FIREBASE_DB_SECRET}
+    raid_url = f"{FIREBASE_DB_URL}/raid/current.json"
+    resp = requests.get(raid_url, params=auth, timeout=10)
+    raid = resp.json() if resp.status_code == 200 else None
+    now = int(time.time())
+
+    if not raid or not isinstance(raid, dict) or now >= int(raid.get("endsAt", 0)):
+        prev_level = int(raid.get("level", 0)) if isinstance(raid, dict) else 0
+        next_level = (prev_level % len(RAID_BOSSES)) + 1
+        template = RAID_BOSSES[next_level - 1]
+        raid = {
+            "id": f"boss_{now}",
+            "level": template["level"],
+            "name": template["name"],
+            "maxHp": template["maxHp"],
+            "hp": template["maxHp"],
+            "rewardAsh": template["ash"],
+            "rewardIce": template["ice"],
+            "rewardMana": template["mana"],
+            "endsAt": now + RAID_DURATION_SEC,
+            "defeated": False,
+            "damage": {},
+            "claimed": {},
+        }
+        requests.put(raid_url, params=auth, json=raid, timeout=10)
+
+    return raid
 
 
 @app.route("/", methods=["GET"])
@@ -215,6 +254,154 @@ def check_subscription():
     status = (res.get("result") or {}).get("status", "")
     is_subscribed = status in ("member", "administrator", "creator")
     return jsonify({"subscribed": is_subscribed, "status": status}), 200
+
+
+@app.route("/api/raid/status", methods=["GET"])
+def raid_status():
+    if not FIREBASE_DB_SECRET:
+        return jsonify({"ok": False, "error": "Сервер не настроен"}), 500
+
+    uid = str(request.args.get("uid", "")).strip()
+    try:
+        raid = get_or_create_raid()
+        dmg_map = raid.get("damage") or {}
+        leaderboard = sorted(
+            [
+                {"uid": k, "name": v.get("name", f"Игрок {k[-4:]}"), "damage": v.get("total", 0)}
+                for k, v in dmg_map.items()
+                if isinstance(v, dict)
+            ],
+            key=lambda x: x["damage"],
+            reverse=True,
+        )
+
+        my_dmg = dmg_map.get(uid, {}).get("total", 0) if uid and isinstance(dmg_map.get(uid), dict) else 0
+        claimed = bool((raid.get("claimed") or {}).get(uid)) if uid else False
+
+        return jsonify({
+            "ok": True,
+            "id": raid["id"],
+            "level": raid["level"],
+            "name": raid["name"],
+            "maxHp": raid["maxHp"],
+            "hp": raid["hp"],
+            "endsAt": raid["endsAt"],
+            "defeated": raid.get("defeated", False),
+            "myDamage": my_dmg,
+            "claimed": claimed,
+            "rewardAsh": raid["rewardAsh"],
+            "rewardIce": raid["rewardIce"],
+            "rewardMana": raid["rewardMana"],
+            "leaderboard": leaderboard[:10],
+        }), 200
+    except Exception as e:
+        logger.exception("Raid status error: %s", e)
+        return jsonify({"ok": False, "error": "Ошибка загрузки рейда"}), 500
+
+
+@app.route("/api/raid/hit", methods=["POST"])
+def raid_hit():
+    if not FIREBASE_DB_SECRET:
+        return jsonify({"ok": False, "error": "Сервер не настроен"}), 500
+
+    data = request.get_json(silent=True) or {}
+    uid = str(data.get("uid", "")).strip()
+    username = str(data.get("name", "Хранитель"))[:24]
+    try:
+        damage = int(data.get("damage", 0))
+    except (TypeError, ValueError):
+        damage = 0
+
+    if not uid or damage <= 0:
+        return jsonify({"ok": False, "error": "Некорректные данные"}), 400
+
+    # Ограничение урона за одну 30-секундную попытку
+    damage = min(damage, 25000)
+
+    try:
+        auth = {"auth": FIREBASE_DB_SECRET}
+        raid = get_or_create_raid()
+        if raid.get("defeated"):
+            return jsonify({"ok": False, "error": "Босс уже повержен!"}), 400
+
+        new_hp = max(0, int(raid["hp"]) - damage)
+        defeated = new_hp == 0
+
+        dmg_url = f"{FIREBASE_DB_URL}/raid/current/damage/{uid}.json"
+        prev_resp = requests.get(dmg_url, params=auth, timeout=10)
+        prev = prev_resp.json() if prev_resp.status_code == 200 and isinstance(prev_resp.json(), dict) else {}
+        new_total = int(prev.get("total", 0)) + damage
+
+        requests.put(dmg_url, params=auth, json={"name": username, "total": new_total}, timeout=10)
+        requests.patch(
+            f"{FIREBASE_DB_URL}/raid/current.json",
+            params=auth,
+            json={"hp": new_hp, "defeated": defeated},
+            timeout=10,
+        )
+
+        return jsonify({
+            "ok": True,
+            "hp": new_hp,
+            "maxHp": raid["maxHp"],
+            "defeated": defeated,
+            "myDamage": new_total,
+        }), 200
+    except Exception as e:
+        logger.exception("Raid hit error: %s", e)
+        return jsonify({"ok": False, "error": "Ошибка сохранения урона"}), 500
+
+
+@app.route("/api/raid/claim", methods=["POST"])
+def raid_claim():
+    if not FIREBASE_DB_SECRET:
+        return jsonify({"ok": False, "error": "Сервер не настроен"}), 500
+
+    data = request.get_json(silent=True) or {}
+    uid = str(data.get("uid", "")).strip()
+    if not uid:
+        return jsonify({"ok": False, "error": "Нет uid"}), 400
+
+    try:
+        auth = {"auth": FIREBASE_DB_SECRET}
+        raid = get_or_create_raid()
+        if not raid.get("defeated"):
+            return jsonify({"ok": False, "error": "Босс ещё жив"}), 400
+
+        dmg_map = raid.get("damage") or {}
+        if uid not in dmg_map:
+            return jsonify({"ok": False, "error": "Ты не участвовал в бою"}), 400
+
+        claimed_map = raid.get("claimed") or {}
+        if claimed_map.get(uid):
+            return jsonify({"ok": False, "error": "Награда уже получена"}), 400
+
+        sorted_uids = sorted(
+            [k for k, v in dmg_map.items() if isinstance(v, dict)],
+            key=lambda k: dmg_map[k].get("total", 0),
+            reverse=True,
+        )
+        rank = sorted_uids.index(uid) + 1
+        bonus_shards = 3 if rank == 1 else (2 if rank == 2 else (1 if rank == 3 else 0))
+
+        requests.put(
+            f"{FIREBASE_DB_URL}/raid/current/claimed/{uid}.json",
+            params=auth,
+            json=True,
+            timeout=10,
+        )
+
+        return jsonify({
+            "ok": True,
+            "rank": rank,
+            "rewardMana": raid["rewardMana"],
+            "rewardAsh": raid["rewardAsh"],
+            "rewardIce": raid["rewardIce"],
+            "rewardShards": bonus_shards,
+        }), 200
+    except Exception as e:
+        logger.exception("Raid claim error: %s", e)
+        return jsonify({"ok": False, "error": "Ошибка выдачи награды"}), 500
 
 
 @app.route("/webhook", methods=["POST"])
