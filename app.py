@@ -50,9 +50,9 @@ STARS_CATALOG = {
 }
 
 RAID_BOSSES = [
-    {"level": 1, "name": "Обсидиановый голем", "maxHp": 50000, "ash": 2, "ice": 1, "mana": 25000},
-    {"level": 2, "name": "Ледяной титан", "maxHp": 100000, "ash": 3, "ice": 2, "mana": 50000},
-    {"level": 3, "name": "Пожиратель недр", "maxHp": 200000, "ash": 4, "ice": 3, "mana": 100000},
+    {"level": 1, "name": "Обсидиановый голем", "maxHp": 500000, "ash": 2, "ice": 1, "mana": 25000},
+    {"level": 2, "name": "Ледяной титан", "maxHp": 1500000, "ash": 3, "ice": 2, "mana": 50000},
+    {"level": 3, "name": "Пожиратель недр", "maxHp": 5000000, "ash": 4, "ice": 3, "mana": 100000},
 ]
 
 RAID_DURATION_SEC = 24 * 60 * 60  # 24 часа на босса
@@ -316,7 +316,7 @@ def raid_hit():
         return jsonify({"ok": False, "error": "Некорректные данные"}), 400
 
     # Ограничение урона за одну 30-секундную попытку
-    damage = min(damage, 25000)
+    damage = min(damage, 250000)
 
     try:
         auth = {"auth": FIREBASE_DB_SECRET}
