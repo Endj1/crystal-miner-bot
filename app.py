@@ -27,7 +27,8 @@ TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 # Список заблокированных Telegram ID
 BANNED_UIDS = {
-    "1214555803",  # Декабрь / Q
+    "1214555803",  # Декабрь
+    "8858143731",  # Q
 }
 
 INIT_DATA_MAX_AGE_SEC = 24 * 60 * 60  # 24 часа
@@ -259,7 +260,6 @@ def player_sync():
         prev_updated = int(prev.get("updatedAt", 0) or 0)
         now_ms = int(time.time() * 1000)
 
-        # Защита от резкого скачка Осколков (> 200 за одну синхронизацию — логируем и отклоняем)
         if prev and shards - prev_shards > 200:
             logger.warning(
                 "SUSPICIOUS SHARD JUMP: uid=%s name=%s prev=%s new=%s",
