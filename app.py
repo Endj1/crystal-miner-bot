@@ -1,7 +1,10 @@
 import os
 import json
 import time
+import hmac
+import hashlib
 import logging
+from urllib.parse import parse_qsl
 import requests
 from flask import Flask, request, jsonify
 from flask_cors import CORS
@@ -21,6 +24,16 @@ FIREBASE_DB_URL = "https://crystal-miner-8f1d6-default-rtdb.europe-west1.firebas
 FIREBASE_DB_SECRET = os.environ.get("FIREBASE_DB_SECRET", "")
 
 TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
+
+# Список заблокированных Telegram ID
+BANNED_UIDS = {
+    "1214555803",  # Декабрь / Q
+}
+
+INIT_DATA_MAX_AGE_SEC = 24 * 60 * 60  # 24 часа
+
+REFERRAL_TARGET = 10
+REFERRAL_SHARDS = 15
 
 STARS_CATALOG = {
     "stars_shards_5": {
@@ -56,6 +69,75 @@ RAID_BOSSES = [
 ]
 
 RAID_DURATION_SEC = 24 * 60 * 60  # 24 часа на босса
+RAID_HIT_COOLDOWN_SEC = 25        # Минимальная пауза между атаками
+
+
+def is_valid_uid(uid: str) -> bool:
+    return bool(uid) and len(uid) <= 64 and all(c.isalnum() or c in "_-" for c in uid)
+
+
+def verify_telegram_init_data(init_data: str):
+    """
+    Проверяет HMAC-SHA256 подпись Telegram.WebApp.initData.
+    Возвращает dict с пользователем {"id": "...", "name": "...", "username": "..."} или (None, error_msg).
+    """
+    if not BOT_TOKEN:
+        return None, "BOT_TOKEN не настроен на сервере"
+    if not init_data or not isinstance(init_data, str):
+        return None, "Откройте игру через Telegram"
+
+    try:
+        parsed = dict(parse_qsl(init_data, keep_blank_values=True))
+    except Exception:
+        return None, "Некорректные данные авторизации"
+
+    received_hash = parsed.pop("hash", None)
+    if not received_hash:
+        return None, "Отсутствует подпись Telegram"
+
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+    secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
+    calculated_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    if not hmac.compare_digest(calculated_hash, received_hash):
+        return None, "Неверная подпись Telegram"
+
+    auth_date_str = parsed.get("auth_date", "0")
+    try:
+        auth_date = int(auth_date_str)
+    except ValueError:
+        return None, "Некорректный auth_date"
+
+    if int(time.time()) - auth_date > INIT_DATA_MAX_AGE_SEC:
+        return None, "Сессия устарела — перезапусти игру в Telegram"
+
+    user_raw = parsed.get("user")
+    if not user_raw:
+        return None, "Нет данных пользователя"
+
+    try:
+        user_obj = json.loads(user_raw)
+    except Exception:
+        return None, "Ошибка чтения профиля"
+
+    uid = str(user_obj.get("id", "")).strip()
+    if not uid.isdigit():
+        return None, "Некорректный Telegram ID"
+
+    name = (user_obj.get("first_name") or user_obj.get("username") or f"Игрок {uid[-4:]}").strip()[:32]
+    username = (user_obj.get("username") or "").strip()[:32]
+    return {"id": uid, "name": name, "username": username}, None
+
+
+def auth_request_user(data: dict):
+    init_data = str(data.get("initData", "")).strip()
+    user, err = verify_telegram_init_data(init_data)
+    if err:
+        return None, (jsonify({"ok": False, "error": err}), 401)
+    if user["id"] in BANNED_UIDS:
+        logger.warning("BANNED USER BLOCKED: uid=%s name=%s", user["id"], user["name"])
+        return None, (jsonify({"ok": False, "error": "Аккаунт заблокирован"}), 403)
+    return user, None
 
 
 def tg_post(method: str, payload: dict):
@@ -111,8 +193,8 @@ def get_or_create_raid():
     raid = resp.json() if resp.status_code == 200 else None
     now = int(time.time())
 
-    if not raid or not isinstance(raid, dict) or now >= int(raid.get("endsAt", 0)):
-        prev_level = int(raid.get("level", 0)) if isinstance(raid, dict) else 0
+    if not raid or not isinstance(raid, dict) or now >= int(raid.get("endsAt", 0) or 0):
+        prev_level = int(raid.get("level", 0) or 0) if isinstance(raid, dict) else 0
         next_level = (prev_level % len(RAID_BOSSES)) + 1
         template = RAID_BOSSES[next_level - 1]
         raid = {
@@ -137,6 +219,143 @@ def get_or_create_raid():
 @app.route("/", methods=["GET"])
 def health():
     return jsonify({"status": "ok", "service": "Crystal Miner Bot"}), 200
+
+
+@app.route("/api/player/sync", methods=["POST"])
+def player_sync():
+    """Защищённое обновление прогресса игрока в /players/{uid}."""
+    if not FIREBASE_DB_SECRET:
+        return jsonify({"ok": False, "error": "Сервер не настроен"}), 500
+
+    data = request.get_json(silent=True) or {}
+    user, err_resp = auth_request_user(data)
+    if err_resp:
+        return err_resp
+
+    uid = user["id"]
+    name = user["name"]
+
+    try:
+        mana = int(float(data.get("mana", 0)))
+        lifetime = int(float(data.get("lifetimeEarned", 0)))
+        shards = int(float(data.get("shards", 0)))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Некорректные числа"}), 400
+
+    if mana < 0 or lifetime < 0 or shards < 0:
+        return jsonify({"ok": False, "error": "Отрицательные значения запрещены"}), 400
+    if shards > 5000:
+        logger.warning("SUSPICIOUS SHARDS: uid=%s name=%s shards=%s", uid, name, shards)
+        return jsonify({"ok": False, "error": "Превышен допустимый лимит Осколков"}), 400
+
+    try:
+        auth = {"auth": FIREBASE_DB_SECRET}
+        player_url = f"{FIREBASE_DB_URL}/players/{uid}.json"
+        prev_resp = requests.get(player_url, params=auth, timeout=10)
+        prev = prev_resp.json() if prev_resp.status_code == 200 and isinstance(prev_resp.json(), dict) else {}
+
+        prev_lifetime = int(prev.get("lifetimeEarned", 0) or 0)
+        prev_shards = int(prev.get("shards", 0) or 0)
+        prev_updated = int(prev.get("updatedAt", 0) or 0)
+        now_ms = int(time.time() * 1000)
+
+        # Защита от резкого скачка Осколков (> 200 за одну синхронизацию — логируем и отклоняем)
+        if prev and shards - prev_shards > 200:
+            logger.warning(
+                "SUSPICIOUS SHARD JUMP: uid=%s name=%s prev=%s new=%s",
+                uid, name, prev_shards, shards,
+            )
+
+        if prev_lifetime > 0 and lifetime > prev_lifetime and prev_updated > 0:
+            dt_sec = max(1, (now_ms - prev_updated) / 1000.0)
+            gain_rate = (lifetime - prev_lifetime) / dt_sec
+            if gain_rate > 1e12:
+                logger.warning(
+                    "SUSPICIOUS MANA RATE: uid=%s name=%s rate=%.2e/s dt=%.1fs prev=%s new=%s",
+                    uid, name, gain_rate, dt_sec, prev_lifetime, lifetime,
+                )
+
+        safe_lifetime = max(prev_lifetime, lifetime)
+
+        payload = {
+            "name": name,
+            "mana": mana,
+            "lifetimeEarned": safe_lifetime,
+            "shards": shards,
+            "updatedAt": now_ms,
+        }
+        requests.patch(player_url, params=auth, json=payload, timeout=10)
+        return jsonify({"ok": True}), 200
+    except Exception as e:
+        logger.exception("Player sync error: %s", e)
+        return jsonify({"ok": False, "error": "Ошибка сохранения"}), 500
+
+
+@app.route("/api/referral/register", methods=["POST"])
+def referral_register():
+    """Засчитывает реферала на сервере (поскольку /players закрыт на запись с клиента)."""
+    if not FIREBASE_DB_SECRET:
+        return jsonify({"ok": False, "error": "Сервер не настроен"}), 500
+
+    data = request.get_json(silent=True) or {}
+    user, err_resp = auth_request_user(data)
+    if err_resp:
+        return err_resp
+
+    uid = user["id"]
+    inviter_id = str(data.get("inviter_id", "")).strip()
+    if not is_valid_uid(inviter_id) or inviter_id == uid or inviter_id in BANNED_UIDS:
+        return jsonify({"ok": False, "error": "Некорректный пригласивший"}), 400
+
+    try:
+        auth = {"auth": FIREBASE_DB_SECRET}
+        used_url = f"{FIREBASE_DB_URL}/referrals_used/{uid}.json"
+        if requests.get(used_url, params=auth, timeout=10).json() is not None:
+            return jsonify({"ok": True, "already": True}), 200
+
+        requests.put(used_url, params=auth, json=inviter_id, timeout=10)
+
+        inv_url = f"{FIREBASE_DB_URL}/players/{inviter_id}.json"
+        inv_data = requests.get(inv_url, params=auth, timeout=10).json()
+        if not isinstance(inv_data, dict):
+            return jsonify({"ok": True, "counted": False}), 200
+
+        new_count = int(inv_data.get("referralCount", 0) or 0) + 1
+        patch_data = {"referralCount": new_count}
+        if new_count >= REFERRAL_TARGET and not inv_data.get("ref10Rewarded"):
+            patch_data["ref10Rewarded"] = True
+            patch_data["pendingShards"] = int(inv_data.get("pendingShards", 0) or 0) + REFERRAL_SHARDS
+
+        requests.patch(inv_url, params=auth, json=patch_data, timeout=10)
+        return jsonify({"ok": True, "counted": True}), 200
+    except Exception as e:
+        logger.exception("Referral register error: %s", e)
+        return jsonify({"ok": False, "error": "Ошибка сервера"}), 500
+
+
+@app.route("/api/referral/claim", methods=["POST"])
+def referral_claim():
+    """Выдаёт накопленные реферальные Осколки (pendingShards) на сервере."""
+    if not FIREBASE_DB_SECRET:
+        return jsonify({"ok": False, "error": "Сервер не настроен"}), 500
+
+    data = request.get_json(silent=True) or {}
+    user, err_resp = auth_request_user(data)
+    if err_resp:
+        return err_resp
+
+    uid = user["id"]
+    try:
+        auth = {"auth": FIREBASE_DB_SECRET}
+        pending_url = f"{FIREBASE_DB_URL}/players/{uid}/pendingShards.json"
+        amount = requests.get(pending_url, params=auth, timeout=10).json()
+        amount = int(amount or 0)
+        if amount > 0:
+            requests.put(pending_url, params=auth, json=0, timeout=10)
+        return jsonify({"ok": True, "shards": amount}), 200
+    except Exception as e:
+        logger.exception("Referral claim error: %s", e)
+        return jsonify({"ok": False, "error": "Ошибка сервера"}), 500
 
 
 @app.route("/api/create-invoice", methods=["POST"])
@@ -178,10 +397,14 @@ def redeem_promo():
         return jsonify({"error": "Сервер промокодов не настроен"}), 500
 
     data = request.get_json(silent=True) or {}
-    user_id = str(data.get("user_id", "")).strip()
+    user, err_resp = auth_request_user(data)
+    if err_resp:
+        return err_resp
+
+    user_id = user["id"]
     code = str(data.get("code", "")).strip().upper()
 
-    if not user_id or not code:
+    if not code:
         return jsonify({"error": "Введите промокод"}), 400
     if not all(c.isalnum() or c in "_-" for c in code) or len(code) > 32:
         return jsonify({"error": "Некорректный формат кода"}), 400
@@ -264,18 +487,21 @@ def raid_status():
     uid = str(request.args.get("uid", "")).strip()
     try:
         raid = get_or_create_raid()
-        dmg_map = raid.get("damage") or {}
+        raw_dmg = raid.get("damage") or {}
+        dmg_map = {
+            k: v for k, v in raw_dmg.items()
+            if k not in BANNED_UIDS and isinstance(v, dict)
+        }
         leaderboard = sorted(
             [
                 {"uid": k, "name": v.get("name", f"Игрок {k[-4:]}"), "damage": v.get("total", 0)}
                 for k, v in dmg_map.items()
-                if isinstance(v, dict)
             ],
             key=lambda x: x["damage"],
             reverse=True,
         )
 
-        my_dmg = dmg_map.get(uid, {}).get("total", 0) if uid and isinstance(dmg_map.get(uid), dict) else 0
+        my_dmg = dmg_map.get(uid, {}).get("total", 0) if uid and uid not in BANNED_UIDS else 0
         claimed = bool((raid.get("claimed") or {}).get(uid)) if uid else False
 
         return jsonify({
@@ -305,18 +531,21 @@ def raid_hit():
         return jsonify({"ok": False, "error": "Сервер не настроен"}), 500
 
     data = request.get_json(silent=True) or {}
-    uid = str(data.get("uid", "")).strip()
-    username = str(data.get("name", "Хранитель"))[:24]
-    try:
-        damage = int(data.get("damage", 0))
-    except (TypeError, ValueError):
-        damage = 0
+    user, err_resp = auth_request_user(data)
+    if err_resp:
+        return err_resp
 
-    if not uid or damage <= 0:
+    uid = user["id"]
+    username = user["name"][:24]
+    try:
+        raw_damage = int(data.get("damage", 0))
+    except (TypeError, ValueError):
+        raw_damage = 0
+
+    if raw_damage <= 0:
         return jsonify({"ok": False, "error": "Некорректные данные"}), 400
 
-    # Ограничение урона за одну 30-секундную попытку
-    damage = min(damage, 250000)
+    damage = min(raw_damage, 250000)
 
     try:
         auth = {"auth": FIREBASE_DB_SECRET}
@@ -324,21 +553,46 @@ def raid_hit():
         if raid.get("defeated"):
             return jsonify({"ok": False, "error": "Босс уже повержен!"}), 400
 
-        new_hp = max(0, int(raid["hp"]) - damage)
-        defeated = new_hp == 0
-
+        now = int(time.time())
         dmg_url = f"{FIREBASE_DB_URL}/raid/current/damage/{uid}.json"
         prev_resp = requests.get(dmg_url, params=auth, timeout=10)
         prev = prev_resp.json() if prev_resp.status_code == 200 and isinstance(prev_resp.json(), dict) else {}
-        new_total = int(prev.get("total", 0)) + damage
 
-        requests.put(dmg_url, params=auth, json={"name": username, "total": new_total}, timeout=10)
+        last_hit = int(prev.get("lastHit", 0) or 0)
+        delta_sec = (now - last_hit) if last_hit > 0 else None
+
+        if RAID_HIT_COOLDOWN_SEC > 0 and delta_sec is not None and delta_sec < RAID_HIT_COOLDOWN_SEC:
+            wait_sec = RAID_HIT_COOLDOWN_SEC - delta_sec
+            logger.warning("RAID FAST HIT: uid=%s name=%s delta=%ss", uid, username, delta_sec)
+            return jsonify({"ok": False, "error": f"Подожди {wait_sec} сек. перед следующей атакой"}), 429
+
+        new_hp = max(0, int(raid["hp"]) - damage)
+        defeated = new_hp == 0
+        hits = int(prev.get("hits", 0) or 0) + 1
+        max_raw = max(int(prev.get("maxRawDamage", 0) or 0), raw_damage)
+        new_total = int(prev.get("total", 0) or 0) + damage
+
+        entry = {
+            "name": username,
+            "total": new_total,
+            "hits": hits,
+            "lastHit": now,
+            "lastHitUtc": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(now)),
+            "lastRawDamage": raw_damage,
+            "maxRawDamage": max_raw,
+        }
+        if delta_sec is not None:
+            entry["lastDeltaSec"] = delta_sec
+
+        requests.put(dmg_url, params=auth, json=entry, timeout=10)
         requests.patch(
             f"{FIREBASE_DB_URL}/raid/current.json",
             params=auth,
             json={"hp": new_hp, "defeated": defeated},
             timeout=10,
         )
+
+        logger.info("RAID HIT: uid=%s name=%s raw=%s applied=%s total=%s hits=%s", uid, username, raw_damage, damage, new_total, hits)
 
         return jsonify({
             "ok": True,
@@ -358,17 +612,22 @@ def raid_claim():
         return jsonify({"ok": False, "error": "Сервер не настроен"}), 500
 
     data = request.get_json(silent=True) or {}
-    uid = str(data.get("uid", "")).strip()
-    if not uid:
-        return jsonify({"ok": False, "error": "Нет uid"}), 400
+    user, err_resp = auth_request_user(data)
+    if err_resp:
+        return err_resp
 
+    uid = user["id"]
     try:
         auth = {"auth": FIREBASE_DB_SECRET}
         raid = get_or_create_raid()
         if not raid.get("defeated"):
             return jsonify({"ok": False, "error": "Босс ещё жив"}), 400
 
-        dmg_map = raid.get("damage") or {}
+        raw_dmg = raid.get("damage") or {}
+        dmg_map = {
+            k: v for k, v in raw_dmg.items()
+            if k not in BANNED_UIDS and isinstance(v, dict)
+        }
         if uid not in dmg_map:
             return jsonify({"ok": False, "error": "Ты не участвовал в бою"}), 400
 
@@ -377,7 +636,7 @@ def raid_claim():
             return jsonify({"ok": False, "error": "Награда уже получена"}), 400
 
         sorted_uids = sorted(
-            [k for k, v in dmg_map.items() if isinstance(v, dict)],
+            dmg_map.keys(),
             key=lambda k: dmg_map[k].get("total", 0),
             reverse=True,
         )
@@ -390,6 +649,8 @@ def raid_claim():
             json=True,
             timeout=10,
         )
+
+        logger.info("RAID CLAIM: uid=%s rank=%s shards=%s", uid, rank, bonus_shards)
 
         return jsonify({
             "ok": True,
